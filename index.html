@@ -170,15 +170,15 @@ function paint(box, pxPerUnit) {
 }
 
 const sm = (a, b, x) => { const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
-const EYES_X0 = Math.min(...OPEN.map((p) => p[0])) - 4;
-const EYES_X1 = Math.max(...OPEN2.map((p) => p[0])) + 4;
+const EYES_X0 = Math.min(...OPEN.map((p) => p[0])) - 8;
+const EYES_X1 = Math.max(...OPEN2.map((p) => p[0])) + 8;
 const EYES_MID = { x: (EYES_X0 + EYES_X1) / 2, y: (EYE.y + oy0) / 2 };
 const L3R = EYE.R * 1.12;
 
 camera.aspect = innerWidth / innerHeight; camera.fov = camera.aspect < 1 ? 42 : 35;
 const ZOOM_FROM = { x: 50, y: FACE_H / 2 };
 const ZOOM_BOX0 = [100, FACE_H];
-const ZOOM_BOX1 = [Math.max(16, EYES_X1 - EYES_X0), 10];
+const ZOOM_BOX1 = [Math.max(24, (EYES_X1 - EYES_X0) * 1.35), 16];
 const D0 = fitDistance(ZOOM_BOX0), D1 = fitDistance(ZOOM_BOX1);
 const BUF_H = innerHeight * renderer.getPixelRatio();
 const SCALE0 = BUF_H / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
