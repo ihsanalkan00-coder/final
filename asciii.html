@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#000000" />
+<title>Digit Portrait</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  .vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(110% 85% at 50% 48%, transparent 50%, rgba(0, 0, 0, .6) 82%, #000 100%);
+  }
+  .grain { position: fixed; inset: -50%; pointer-events: none; opacity: .07; mix-blend-mode: screen; animation: grain .9s steps(6) infinite; }
+  @keyframes grain { 0% { transform: translate(0, 0); } 33% { transform: translate(-3%, 2%); } 66% { transform: translate(2%, -3%); } 100% { transform: translate(0, 0); } }
+  .fade { position: fixed; inset: 0; background: #000; pointer-events: none; transition: opacity 1.8s ease; }
+  .fade.gone { opacity: 0; }
+  #replay {
+    position: fixed; right: max(20px, env(safe-area-inset-right)); bottom: max(20px, env(safe-area-inset-bottom));
+    width: 48px; height: 48px; border-radius: 50%; padding: 0; cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, .28); background: rgba(20, 20, 20, .4);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    color: #eee; display: grid; place-items: center;
+    opacity: 0; transform: scale(.85); pointer-events: none;
+    transition: opacity .9s ease, transform .9s ease, background .3s;
+  }
+  #replay.show { opacity: .85; transform: scale(1); pointer-events: auto; }
+  #replay:hover { background: rgba(60, 60, 60, .5); }
+  #replay svg { width: 20px; height: 20px; }
+</style>
+<script type="importmap">
+  { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<canvas class="grain" id="grain" width="256" height="256"></canvas>
+<div class="vignette"></div>
+<div class="fade" id="fade"></div>
+<button id="replay" aria-label="Replay">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" />
+  </svg>
+</button>
+<script type="module">
+import * as THREE from 'three';
+
+const QS = new URLSearchParams(location.search);
+const MOBILE = matchMedia('(pointer: coarse)').matches || Math.min(innerWidth, innerHeight) < 600;
+
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, MOBILE ? 1.75 : 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.05, 2000);
+
+let seed = 1;
+function reseed(s) { seed = s; }
+function rnd() {
+  seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+/* ---------- portrait coordinates calibrated to face.jpg (1024x575) ---------- */
+const PHOTO = await new Promise((ok, fail) => {
+  const im = new Image(); im.onload = () => ok(im); im.onerror = fail; im.src = 'face.png';
+});
+const PX = PHOTO.width / 100;
+const FACE_W = 100, FACE_H = PHOTO.height / PX;
+const U = (px, py) => [px / PX, py / PX];
+
+// Viewer-left (her right) eye & viewer-right (her left) eye
+const [ix0, iy0] = U(515.3, 82.9);
+const IRIS = { x: ix0, y: iy0 };
+const EYE = { x: ix0, y: iy0, w: 68 / PX, R: 12 / PX };
+const [ox0, oy0] = U(626.5, 95.4);
+const OTHER_EYE = [ox0, oy0];
+const [clx, cly] = U(519, 79);
+
+const OPEN = [
+  [478, 92], [492, 76], [512, 71], [532, 74], [546, 86], [534, 96], [512, 98], [492, 96]
+].map(([x, y]) => U(x, y));
+
+const OPEN2 = [
+  [596, 98], [612, 86], [628, 84], [646, 90], [656, 102], [642, 111], [622, 111], [606, 106]
+].map(([x, y]) => U(x, y));
+
+const EYES = [
+  { iris: IRIS, R: EYE.R, open: OPEN, cl: [clx, cly], dir: -1, seed: 33 },
+  { iris: { x: ox0, y: oy0 }, R: 12.5 / PX, open: OPEN2, cl: U(630, 91), dir: 1, seed: 34 },
+];
+
+const insidePoly = (poly, x, y) => {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+};
+const spanAt = (poly, x) => {
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((xi <= x) !== (xj <= x)) { const y = yi + (yj - yi) * (x - xi) / (xj - xi); lo = Math.min(lo, y); hi = Math.max(hi, y); }
+  }
+  return [lo, hi];
+};
+
+const grey = (v, a = 1) => `rgba(${v | 0},${v | 0},${v | 0},${a})`;
+
+function drawEyeDetail(g, eye) {
+  reseed(eye.seed);
+  const R = eye.R, x0 = eye.iris.x, y0 = eye.iris.y, [clx, cly] = eye.cl, OPEN = eye.open;
+  g.save();
+  g.beginPath(); OPEN.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath(); g.clip();
+  g.beginPath(); g.arc(x0, y0, R * 1.03, 0, Math.PI * 2); g.clip();
+  for (let k = 0; k < 1300; k++) {
+    const a = rnd() * Math.PI * 2, r0 = R * (0.36 + rnd() * 0.08), r1 = R * (0.78 + rnd() * 0.22);
+    const light = rnd() < 0.5, bend = (rnd() - 0.5) * 0.09;
+    g.strokeStyle = light ? grey(255, 0.26 + rnd() * 0.2) : grey(0, 0.22 + rnd() * 0.18);
+    g.lineWidth = 0.006 + rnd() * 0.018;
+    g.beginPath();
+    g.moveTo(x0 + Math.cos(a) * r0, y0 + Math.sin(a) * r0);
+    const am = a + bend, rm = (r0 + r1) / 2;
+    g.quadraticCurveTo(x0 + Math.cos(am) * rm, y0 + Math.sin(am) * rm, x0 + Math.cos(a) * r1, y0 + Math.sin(a) * r1);
+    g.stroke();
+  }
+  g.fillStyle = '#fff';
+  g.beginPath(); g.ellipse(clx, cly, 0.3, 0.22, -0.4, 0, Math.PI * 2); g.fill();
+  g.restore();
+}
+
+const NOSE = { x: U(574, 0)[0], top: U(0, 115)[1], tip: U(0, 200)[1] };
+function drawNoseDetail(g, ppu) {
+  const P_ = (x, y) => U(x, y);
+  const soft = (pts, w, a, light) => {
+    g.save(); g.lineCap = 'round'; g.lineJoin = 'round';
+    g.strokeStyle = light ? grey(255, a) : grey(0, a); g.lineWidth = w; g.filter = `blur(${w * 0.45 * ppu}px)`;
+    g.beginPath(); pts.map((q) => P_(...q)).forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); g.stroke();
+    g.restore();
+  };
+  soft([[556, 125], [552, 160], [546, 185]], 1.8, 0.18);
+  soft([[592, 125], [598, 160], [604, 185]], 1.8, 0.12);
+  soft([[572, 120], [573, 155], [574, 185]], 0.9, 0.15, true);
+}
+
+function paint(box, pxPerUnit) {
+  const W = Math.max(1, Math.round(box.w * pxPerUnit)), H = Math.max(1, Math.round(box.h * pxPerUnit));
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.setTransform(pxPerUnit, 0, 0, pxPerUnit, -box.x * pxPerUnit, -box.y * pxPerUnit);
+  g.fillStyle = '#000'; g.fillRect(box.x, box.y, box.w, box.h);
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(PHOTO, 0, 0, FACE_W, FACE_H);
+  EYES.forEach((e) => drawEyeDetail(g, e));
+  drawNoseDetail(g, pxPerUnit);
+  const data = g.getImageData(0, 0, W, H).data;
+  const sampler = (x, y) => {
+    const px = Math.min(W - 1, Math.max(0, Math.round((x - box.x) * pxPerUnit)));
+    const py = Math.min(H - 1, Math.max(0, Math.round((y - box.y) * pxPerUnit)));
+    return data[(py * W + px) * 4] / 255;
+  };
+  sampler.canvas = c;
+  return sampler;
+}
+
+const sm = (a, b, x) => { const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const EYES_X0 = Math.min(...OPEN.map((p) => p[0])) - 4;
+const EYES_X1 = Math.max(...OPEN2.map((p) => p[0])) + 4;
+const EYES_MID = { x: (EYES_X0 + EYES_X1) / 2, y: (EYE.y + oy0) / 2 };
+const L3R = EYE.R * 1.12;
+
+camera.aspect = innerWidth / innerHeight; camera.fov = camera.aspect < 1 ? 42 : 35;
+const ZOOM_FROM = { x: 50, y: FACE_H / 2 };
+const ZOOM_BOX0 = [100, FACE_H];
+const ZOOM_BOX1 = [Math.max(16, EYES_X1 - EYES_X0), 10];
+const D0 = fitDistance(ZOOM_BOX0), D1 = fitDistance(ZOOM_BOX1);
+const BUF_H = innerHeight * renderer.getPixelRatio();
+const SCALE0 = BUF_H / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+const DIGIT_PX = MOBILE ? 9 : 11;
+const STEP0 = THREE.MathUtils.clamp(DIGIT_PX * D0 / (1.18 * SCALE0), 0.4, 1.6);
+const N_LEVELS = Math.max(1, Math.ceil(Math.log(D0 / D1) / Math.log(1.5)));
+const RATIO = Math.pow(D0 / D1, 1 / N_LEVELS);
+
+function viewAt(f) {
+  const aim = sm(0, 0.3, f), d = Math.exp(THREE.MathUtils.lerp(Math.log(D0), Math.log(D1), f));
+  const hh = d * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2), hw = hh * camera.aspect;
+  const cx = THREE.MathUtils.lerp(ZOOM_FROM.x, EYES_MID.x, aim), cy = THREE.MathUtils.lerp(ZOOM_FROM.y, EYES_MID.y, aim);
+  return [cx - hw, cy - hh, cx + hw, cy + hh];
+}
+
+const LAYERS = [{ box: { x: 0, y: 0, w: FACE_W, h: FACE_H }, step: STEP0, ppu: 10 }];
+for (let k = 1; k <= N_LEVELS; k++) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let f = (k - 1) / N_LEVELS; f <= 1.0001; f += 0.01) {
+    const v = viewAt(f); x0 = Math.min(x0, v[0]); y0 = Math.min(y0, v[1]); x1 = Math.max(x1, v[2]); y1 = Math.max(y1, v[3]);
+  }
+  const mx = (x1 - x0) * 0.3, my = (y1 - y0) * 0.3;
+  x0 = Math.max(0, x0 - mx); y0 = Math.max(0, y0 - my); x1 = Math.min(FACE_W, x1 + mx); y1 = Math.min(FACE_H, y1 + my);
+  const step = STEP0 / Math.pow(RATIO, k);
+  LAYERS.push({ box: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, step, ppu: THREE.MathUtils.clamp(3.5 / step, 10, 70) });
+}
+
+const coverW = (level, x, y) => {
+  const next = LAYERS[level + 1];
+  if (!next) return 0;
+  if (next.round) return 1 - sm(L3R * 0.7, L3R * 0.98, Math.hypot(x - IRIS.x, y - IRIS.y));
+  const b = next.box;
+  const inside = Math.min(x - b.x, b.x + b.w - x, y - b.y, b.y + b.h - y);
+  return sm(0, Math.min(b.w, b.h) * 0.22, inside);
+};
+
+function depth(x, y) {
+  const dx = (x - 55) / 28, dy = (y - FACE_H * 0.52) / 24;
+  let z = 10 * Math.exp(-(dx * dx + dy * dy) * 1.6);
+  const t = THREE.MathUtils.clamp((y - NOSE.top) / (NOSE.tip - NOSE.top), 0, 1);
+  z += (1.3 + 3.4 * t * t) * Math.exp(-(((x - NOSE.x) / (1.5 + 1.9 * t * t)) ** 2));
+  for (const e of EYES) {
+    const ix = (x - e.iris.x) / e.R, iy = (y - e.iris.y) / e.R;
+    z += 0.5 * Math.sqrt(Math.max(0, 1 - ix * ix - iy * iy));
+  }
+  return z;
+}
+const toWorld = (x, y) => [x - FACE_W / 2, -(y - FACE_H * 0.5), depth(x, y)];
+
+const BROWS = [{ x: U(508, 0)[0], half: 36 / PX }, { x: U(628, 0)[0], half: 42 / PX }];
+const BROW_Y = U(0, 62)[1];
+function browWeight(x, y) {
+  let wx = 0;
+  for (const b of BROWS) wx = Math.max(wx, 1 - sm(b.half, b.half + 5, Math.abs(x - b.x)));
+  const wy = y < BROW_Y ? sm(BROW_Y - 10, BROW_Y - 2.5, y) : 1 - sm(BROW_Y + 1, BROW_Y + 12, y);
+  return wx * wy;
+}
+
+const LID_BAND = 2.6, LOW_BAND = 1.6;
+function lidMap(x, y) {
+  for (const e of EYES) {
+    const xs = e.open.map((q) => q[0]), x0 = Math.min(...xs), x1 = Math.max(...xs);
+    if (x <= x0 || x >= x1) continue;
+    const [t0, t1] = spanAt(e.open, x);
+    if (y >= t0 - LID_BAND && y <= t1 + LOW_BAND) return [t0, t1 - t0, 0, 1 + (x - x0) / (x1 - x0)];
+  }
+  return [0, 0, 0, 0];
+}
+const LIDBOX = { x: Math.min(...OPEN.map((q) => q[0])) - 1, y: Math.min(...OPEN.map((q) => q[1]), ...OPEN2.map((q) => q[1])) - LID_BAND - 1 };
+LIDBOX.w = Math.max(...OPEN2.map((q) => q[0])) + 1 - LIDBOX.x;
+LIDBOX.h = Math.max(...OPEN.map((q) => q[1]), ...OPEN2.map((q) => q[1])) + LOW_BAND + 1 - LIDBOX.y;
+const lidTex = new THREE.CanvasTexture(paint(LIDBOX, 40).canvas);
+lidTex.minFilter = THREE.LinearMipmapLinearFilter; lidTex.generateMipmaps = true;
+
+const P = [], S = [], I = [], M = [], W = [], L = [], BR = [], LM = [];
+const LID_LUM = Math.pow(0.7, 1.3);
+reseed(2026);
+const rnd2 = (() => { let s = 99; return () => { s = (s * 16807) % 2147483647; return s / 2147483647; }; })();
+LAYERS.forEach((layer, level) => {
+  const sample = paint(layer.box, layer.ppu);
+  const b = layer.box, st = layer.step;
+  let row = 0;
+  for (let y = b.y; y <= b.y + b.h; y += st * 0.92, row++) {
+    for (let x0 = b.x + (row % 2) * st * 0.5; x0 <= b.x + b.w; x0 += st) {
+      const x = x0 + (rnd2() - 0.5) * st * 0.5;
+      const own = level > 0 ? coverW(level - 1, x, y) : 1;
+      if (own <= 0.001) continue;
+      let lidV = -1;
+      for (const e of EYES) if (insidePoly(e.open, x, y)) { const [t0, t1] = spanAt(e.open, x); lidV = (y - t0) / (t1 - t0); }
+      const v = sample(x, y);
+      const lm = lidMap(x, y);
+      if (v < 0.07 && lidV < 0 && !lm[3]) continue;
+      const lum = Math.pow(v, 1.3) * (0.92 + rnd2() * 0.16);
+      const edge = Math.min(x, FACE_W - x, y, (FACE_H - y) * 0.85) / 10;
+      let lumE = lum * Math.min(1, Math.max(0, edge)) ** 1.5;
+      if (EYES.some((e) => Math.hypot(x - e.iris.x, y - e.iris.y) < e.R)) lumE *= 1.55;
+      if (lumE < 0.03 && lidV < 0 && !lm[3]) continue;
+      if (v < 0.07) lumE = 0;
+      const w = toWorld(x, y + (rnd2() - 0.5) * st * 0.4);
+      P.push(w[0], w[1], w[2]);
+      S.push(-FACE_W * 0.5 - 15 - rnd2() * 60, w[1] * 0.4 + (rnd2() - 0.5) * 70, w[2] + 10 + rnd2() * 50);
+      const delay = (1 - x / FACE_W) * 0.38 + rnd2() * 0.18;
+      I.push(delay, rnd2(), Math.min(1, lumE), level);
+      M.push(st * 1.18, coverW(level, x, y), Math.floor(rnd2() * 10), level > 0 ? LAYERS[level - 1].step / st : 0);
+      W.push(own);
+      L.push(lidV, LID_LUM * (0.92 + rnd2() * 0.16));
+      LM.push(...lm);
+      BR.push(browWeight(x, y));
+    }
+  }
+});
+
+let DIGIT_INK = 0.3;
+function digitAtlas() {
+  const cell = 64, c = document.createElement('canvas');
+  c.width = cell * 10; c.height = cell;
+  const g = c.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `700 ${cell * 0.9}px "SF Mono", Menlo, Consolas, "Courier New", monospace`;
+  for (let i = 0; i < 10; i++) g.fillText(String(i), i * cell + cell / 2, cell * 0.54);
+  const px = g.getImageData(0, 0, c.width, c.height).data;
+  let sum = 0; for (let i = 0; i < px.length; i += 4) sum += px[i];
+  DIGIT_INK = sum / (px.length / 4) / 255;
+  const tex = new THREE.CanvasTexture(c);
+  tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
+  return tex;
+}
+
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+geo.setAttribute('aStart', new THREE.Float32BufferAttribute(S, 3));
+geo.setAttribute('aInfo', new THREE.Float32BufferAttribute(I, 4));
+geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(M, 4));
+geo.setAttribute('aOwn', new THREE.Float32BufferAttribute(W, 1));
+geo.setAttribute('aLid', new THREE.Float32BufferAttribute(L, 2));
+geo.setAttribute('aBrow', new THREE.Float32BufferAttribute(BR, 1));
+geo.setAttribute('aLidMap', new THREE.Float32BufferAttribute(LM, 4));
+geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 500);
+
+const irisWorld = toWorld(IRIS.x, IRIS.y), iris2World = toWorld(ox0, oy0);
+const uniforms = {
+  uTime: { value: 0 }, uForm: { value: 0 }, uScale: { value: 1000 },
+  uPupil: { value: new THREE.Vector2(irisWorld[0], irisWorld[1]) }, uIrisR: { value: EYE.R },
+  uPupil2: { value: new THREE.Vector2(iris2World[0], iris2World[1]) }, uIrisR2: { value: EYES[1].R },
+  uBlink: { value: 0 }, uBlinkV: { value: 0 }, uBrow: { value: 0 }, uWaveOn: { value: 0 },
+  uDilate: { value: 0 }, uSwirl: { value: 0 },
+  uHand: { value: new THREE.Vector2(DIGIT_PX, DIGIT_PX * RATIO) }, uHand1: { value: new THREE.Vector2(DIGIT_PX, DIGIT_PX * RATIO) },
+  uDigits: { value: digitAtlas() },
+  uLidTex: { value: lidTex }, uLidBox: { value: new THREE.Vector4(LIDBOX.x, LIDBOX.y, LIDBOX.w, LIDBOX.h) }, uFaceH: { value: FACE_H },
+  uDiscK: { value: DIGIT_INK / 0.46 },
+};
+const material = new THREE.ShaderMaterial({
+  uniforms, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`
+    attribute vec3 aStart; attribute vec4 aInfo; attribute vec4 aMeta; attribute float aOwn; attribute vec2 aLid; attribute float aBrow;
+    uniform float uBrow, uWaveOn;
+    attribute vec4 aLidMap; uniform sampler2D uLidTex; uniform vec4 uLidBox; uniform float uFaceH;
+    uniform float uTime, uForm, uScale, uIrisR, uIrisR2, uDilate, uSwirl, uBlink, uBlinkV;
+    uniform vec2 uPupil, uPupil2, uHand, uHand1;
+    varying float vAlpha; varying float vDigit; varying float vSize; varying float vLum;
+    vec2 iris(vec2 p, vec2 c0, float R) {
+      vec2 d = p - c0; float r = length(d);
+      if (r >= R * 1.02) return p;
+      float pr = R * 0.36, pr2 = pr * (1.0 + uDilate);
+      float nr = r < pr ? r * pr2 / pr : pr2 + (r - pr) * (R - pr2) / (R - pr);
+      float a = uSwirl * (1.0 - r / R);
+      float c = cos(a), s = sin(a);
+      return c0 + mat2(c, s, -s, c) * (d / max(r, 1e-4)) * nr;
+    }
+    void main() {
+      vec3 target = position;
+      target.xy = iris(iris(target.xy, uPupil, uIrisR), uPupil2, uIrisR2);
+      target.y += aBrow * uBrow;
+      float wa = dot(target.xy, vec2(0.80, 0.60)) * 0.34 - uTime * 1.6;
+      float wb = dot(target.xy, vec2(-0.55, 0.83)) * 0.21 - uTime * 1.05;
+      float wave = (0.65 * sin(wa) + 0.35 * sin(wb)) * uWaveOn;
+      float crest = max(0.0, wave);
+      target.z += wave * 1.1;
+      float lum = aInfo.z, flip = 0.0;
+      float p = clamp((uForm - aInfo.x) / 0.35, 0.0, 1.0);
+      float e = 1.0 - pow(1.0 - p, 3.0);
+      vec3 pos = mix(aStart, target, e);
+      float arc = sin(3.14159 * e), ph = aInfo.y * 6.2832;
+      pos.y += arc * (8.0 + 18.0 * aInfo.y) * sin(ph);
+      pos.z += arc * 14.0 * cos(ph);
+      pos.xy += (1.0 - e) * vec2(sin(uTime * 2.3 + ph * 3.0), cos(uTime * 3.1 + ph * 2.0)) * 1.6;
+      vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+      float dist = max(-mv.z, 0.01);
+      float px = aMeta.x * uScale / dist;
+      lum *= 1.0 + 0.4 * crest - 0.12 * max(0.0, -wave);
+      float alpha = max(lum, 0.35) * smoothstep(0.0, 0.08, p) * mix(0.9, 1.0, e) * mix(1.0, lum / max(lum, 0.35), e);
+      vec2 handOut = aInfo.w > 0.5 ? uHand1 : uHand;
+      vec2 handIn = aInfo.w > 1.5 ? uHand1 : uHand;
+      alpha *= 1.0 - aMeta.y * smoothstep(handOut.x, handOut.y, px);
+      if (aMeta.w > 0.0) alpha *= aOwn * smoothstep(handIn.x, handIn.y, px * aMeta.w);
+      else alpha *= smoothstep(0.8, 2.6, px);
+      if (alpha < 0.004 || mv.z > -0.05) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
+      float rate = mix(14.0, 0.18, e) + crest * 3.0;
+      vDigit = mod(aMeta.z + floor(uTime * rate + aInfo.y * 10.0) + flip * 7.0, 10.0);
+      vAlpha = alpha; vLum = lum;
+      vSize = min(px, 140.0);
+      gl_PointSize = vSize;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D uDigits;
+    uniform float uDiscK;
+    varying float vAlpha; varying float vDigit; varying float vSize; varying float vLum;
+    void main() {
+      vec2 c = gl_PointCoord - 0.5;
+      float disc = smoothstep(0.5, 0.25, length(c)) * uDiscK;
+      float g = texture2D(uDigits, vec2((vDigit + clamp(gl_PointCoord.x, 0.02, 0.98)) / 10.0, 1.0 - gl_PointCoord.y)).r;
+      float k = smoothstep(5.5, 9.5, vSize);
+      float a = mix(disc, g, k) * vAlpha;
+      if (a < 0.01) discard;
+      gl_FragColor = vec4(vec3(0.86 + 0.14 * vLum) * min(1.0, a * 1.5), 1.0);
+    }`,
+});
+const points = new THREE.Points(geo, material);
+points.frustumCulled = false;
+scene.add(points);
+
+const SHOTS = [
+  { t: 0,  at: [0, 0, 6],                     box: [104, FACE_H + 4], yaw: -0.12, pitch: 0.02 },
+  { t: 10, at: [0, 0, 6],                     box: [100, FACE_H],     yaw: 0.06,  pitch: 0.0 },
+  { t: 30, at: toWorld(EYES_MID.x, EYES_MID.y), box: ZOOM_BOX1,      yaw: 0.0,   pitch: 0.0 },
+];
+const END = 30;
+const ease = (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+function fitDistance(box) {
+  const tv = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const w = camera.aspect < 1 && box[1] < 20 ? box[0] * 0.78 : box[0];
+  return Math.max(box[1] / (2 * tv), w / (2 * tv * camera.aspect));
+}
+const at = new THREE.Vector3();
+function placeCamera(t) {
+  let i = 0;
+  while (i < SHOTS.length - 2 && t > SHOTS[i + 1].t) i++;
+  const a = SHOTS[i], b = SHOTS[i + 1];
+  const zoom = i === SHOTS.length - 2;
+  const raw = THREE.MathUtils.clamp((t - a.t) / (b.t - a.t), 0, 1);
+  const f = zoom ? (raw < 0.12 ? raw * raw / 0.24 : raw > 0.88 ? 0.88 - (1 - raw) * (1 - raw) / 0.24 : raw - 0.06) / 0.88 : ease(raw);
+  const aim = zoom ? sm(0, 0.3, f) : f;
+  at.set(...a.at).lerp(new THREE.Vector3(...b.at), aim);
+  const d = Math.exp(THREE.MathUtils.lerp(Math.log(fitDistance(a.box)), Math.log(fitDistance(b.box)), f));
+  let yaw = THREE.MathUtils.lerp(a.yaw, b.yaw, f), pitch = THREE.MathUtils.lerp(a.pitch, b.pitch, f);
+  if (t > END) { yaw += Math.sin((t - END) * 0.2) * 0.015; pitch += Math.sin((t - END) * 0.27) * 0.01; }
+  camera.position.set(at.x + Math.sin(yaw) * Math.cos(pitch) * d, at.y + Math.sin(pitch) * d, at.z + Math.cos(yaw) * Math.cos(pitch) * d);
+  camera.lookAt(at);
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = camera.aspect < 1 ? 42 : 35;
+  camera.updateProjectionMatrix();
+  const h = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
+  uniforms.uScale.value = h / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+}
+addEventListener('resize', resize);
+resize();
+
+(() => {
+  const c = document.getElementById('grain'), g = c.getContext('2d'), img = g.createImageData(256, 256);
+  for (let i = 0; i < img.data.length; i += 4) { const v = Math.random() * 255; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
+  g.putImageData(img, 0, 0);
+})();
+
+const replay = document.getElementById('replay');
+const JUMP = Number(QS.get('t')) || 0, FREEZE = QS.has('freeze');
+let t0 = performance.now() - JUMP * 1000;
+replay.addEventListener('click', () => { t0 = performance.now(); replay.classList.remove('show'); });
+requestAnimationFrame(() => document.getElementById('fade').classList.add('gone'));
+
+function frame(now) {
+  const t = FREEZE ? JUMP : (now - t0) / 1000;
+  uniforms.uTime.value = now / 1000;
+  uniforms.uForm.value = sm(0.0, 9.0, t) * 1.4;
+  uniforms.uWaveOn.value = sm(7.5, 10.5, t);
+  uniforms.uDilate.value = 0.08 + 0.07 * Math.sin(now / 1600);
+  uniforms.uSwirl.value = Math.sin(now / 4000) * 0.05;
+  placeCamera(t);
+  if (t > END + 1.5) replay.classList.add('show');
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.__face = { renderer, points, uniforms, camera, LAYERS, DIGIT_PX, RATIO, count: P.length / 3 };
+</script>
+</body>
+</html>
